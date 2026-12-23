@@ -91,11 +91,28 @@ void mix_set_channel_slots(mix_t *mix, unsigned int channel_slots) {
 
 
 static void mix_input_reset(mix_t *mix, unsigned int idx, void *ref) {
+	// leave in_pts alone for silence fill-in
 	mix->pts_offs[idx] = (uint64_t) -1LL;
 	ZERO(mix->last_use[idx]);
 	mix->input_ref[idx] = NULL;
-	mix->in_pts[idx] = mix->out_pts;
 	mix->input_ref[idx] = ref;
+}
+
+
+// least recently used input of a slot
+static unsigned int mix_oldest_index(mix_t *mix, unsigned int stream_channel_slot) {
+	unsigned int oldest = 0;
+	int64_t earliest = INT64_MAX;
+
+	for (unsigned int i = 0; i < mix_num_inputs; i++) {
+		if (earliest > mix->last_use[i] &&
+				i % mix->channel_slots == stream_channel_slot) {
+			oldest = i;
+			earliest = mix->last_use[i];
+		}
+	}
+
+	return oldest;
 }
 
 
@@ -115,27 +132,18 @@ unsigned int mix_get_index(mix_t *mix, void *ptr, unsigned int media_sdp_id, uns
 	}
 
 	if (next < mix_num_inputs) {
-		// must be unused
-		mix->input_ref[next] = ptr;
+		// may already be in use by a returning SSRC
+		mix_input_reset(mix, next, ptr);
 		return next;
 	}
 
 	ilog(LOG_DEBUG, "mix input index #%u too high, cycling to find one to re-use", next);
 
 	// too many inputs - find one to re-use
-	int64_t earliest = 0;
-	next = 0;
-	for (unsigned int i = 0; i < mix_num_inputs; i++) {
-		if ((earliest == 0 || earliest > mix->last_use[i]) &&
-				i % mix->channel_slots == stream_channel_slot) {
-			next = i;
-			earliest = mix->last_use[i];
-		}
-	}
+	next = mix_oldest_index(mix, stream_channel_slot);
 
 	ilog(LOG_DEBUG, "requested slot is %u, Re-using mix input index #%u", stream_channel_slot, next);
 	mix_input_reset(mix, next, ptr);
-	mix->next_idx[stream_channel_slot] = next;
 	return next;
 }
 
@@ -423,7 +431,17 @@ bool mix_add(sink_t *sink, AVFrame *frame) {
 	if (!mix->sink)
 		return false;
 
-	if (mix_add_(mix, frame, sink->mixer_idx, ssrc))
+	// our input was re-used - take over an idle one
+	if (sink->mixer_idx < mix_num_inputs && mix->input_ref[sink->mixer_idx] != sink) {
+		unsigned int idx = mix_output_per_media ? sink->mixer_idx
+			: mix_oldest_index(mix, ssrc->stream->channel_slot);
+		if (now_us() - mix->last_use[idx] > 500000LL) {
+			mix_input_reset(mix, idx, sink);
+			sink->mixer_idx = idx;
+		}
+	}
+
+	if (mix_add_(mix, frame, sink->mixer_idx, sink))
 		ilog(LOG_ERR, "Failed to add decoded packet to mixed output");
 
 	return true;
@@ -447,7 +465,7 @@ bool mix_config(sink_t *sink, const format_t *requested_format, format_t *actual
 	stream_t *stream = ssrc->stream;
 
 	if (G_UNLIKELY(sink->mixer_idx == -1u))
-		sink->mixer_idx = mix_get_index(mix, ssrc, stream->media_sdp_id, stream->channel_slot);
+		sink->mixer_idx = mix_get_index(mix, sink, stream->media_sdp_id, stream->channel_slot);
 
 	if (mix->in_format.format == -1) {
 		format_t req_fmt = *requested_format;
