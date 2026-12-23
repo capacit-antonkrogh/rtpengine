@@ -28,6 +28,7 @@ struct mix_s {
 	uint64_t in_pts[MIX_MAX_INPUTS]; // running counter of next expected adjusted pts
 	int64_t last_use[MIX_MAX_INPUTS]; // to recycle old mix inputs
 	void *input_ref[MIX_MAX_INPUTS]; // to avoid collisions in case of idx re-use
+	void *input_sink[MIX_MAX_INPUTS]; // to detect payload type changes
 	CH_LAYOUT_T channel_layout[MIX_MAX_INPUTS];
 	AVFilterContext *amix_ctx;
 	AVFilterContext *sink_ctx;
@@ -91,11 +92,28 @@ void mix_set_channel_slots(mix_t *mix, unsigned int channel_slots) {
 
 
 static void mix_input_reset(mix_t *mix, unsigned int idx, void *ref) {
+	// leave in_pts alone for silence fill-in
 	mix->pts_offs[idx] = (uint64_t) -1LL;
 	ZERO(mix->last_use[idx]);
 	mix->input_ref[idx] = NULL;
-	mix->in_pts[idx] = mix->out_pts;
 	mix->input_ref[idx] = ref;
+}
+
+
+// least recently used input of a slot
+static unsigned int mix_oldest_index(mix_t *mix, unsigned int stream_channel_slot) {
+	unsigned int oldest = 0;
+	int64_t earliest = INT64_MAX;
+
+	for (unsigned int i = 0; i < mix_num_inputs; i++) {
+		if (earliest > mix->last_use[i] &&
+				i % mix->channel_slots == stream_channel_slot) {
+			oldest = i;
+			earliest = mix->last_use[i];
+		}
+	}
+
+	return oldest;
 }
 
 
@@ -115,23 +133,15 @@ unsigned int mix_get_index(mix_t *mix, void *ptr, unsigned int media_sdp_id, uns
 	}
 
 	if (next < mix_num_inputs) {
-		// must be unused
-		mix->input_ref[next] = ptr;
+		// may already be in use by a returning SSRC
+		mix_input_reset(mix, next, ptr);
 		return next;
 	}
 
 	ilog(LOG_DEBUG, "mix input index #%u too high, cycling to find one to re-use", next);
 
 	// too many inputs - find one to re-use
-	int64_t earliest = 0;
-	next = 0;
-	for (unsigned int i = 0; i < mix_num_inputs; i++) {
-		if ((earliest == 0 || earliest > mix->last_use[i]) &&
-				i % mix->channel_slots == stream_channel_slot) {
-			next = i;
-			earliest = mix->last_use[i];
-		}
-	}
+	next = mix_oldest_index(mix, stream_channel_slot);
 
 	ilog(LOG_DEBUG, "requested slot is %u, Re-using mix input index #%u", stream_channel_slot, next);
 	mix_input_reset(mix, next, ptr);
@@ -327,7 +337,7 @@ static void mix_silence_fill(mix_t *mix) {
 }
 
 
-static int mix_add_(mix_t *mix, AVFrame *frame, unsigned int idx, void *ptr) {
+static int mix_add_(mix_t *mix, AVFrame *frame, unsigned int idx, void *ptr, void *sink) {
 	const char *err;
 
 	err = "index out of range";
@@ -352,9 +362,10 @@ static int mix_add_(mix_t *mix, AVFrame *frame, unsigned int idx, void *ptr) {
 			frame->nb_samples,
 			(unsigned long long) mix->out_pts);
 
-	// adjust for media started late
-	if (G_UNLIKELY(mix->pts_offs[idx] == (uint64_t) -1LL))
+	// adjust for media started late or payload type change
+	if (G_UNLIKELY(mix->pts_offs[idx] == (uint64_t) -1LL || mix->input_sink[idx] != sink))
 		mix->pts_offs[idx] = mix->out_pts - frame->pts;
+	mix->input_sink[idx] = sink;
 	frame->pts += mix->pts_offs[idx];
 
 	// fill missing time
@@ -423,7 +434,17 @@ bool mix_add(sink_t *sink, AVFrame *frame) {
 	if (!mix->sink)
 		return false;
 
-	if (mix_add_(mix, frame, sink->mixer_idx, ssrc))
+	// SSRC's input was re-used - take over an idle one
+	if (sink->mixer_idx < mix_num_inputs && mix->input_ref[sink->mixer_idx] != ssrc) {
+		unsigned int idx = mix_output_per_media ? sink->mixer_idx
+			: mix_oldest_index(mix, ssrc->stream->channel_slot);
+		if (now_us() - mix->last_use[idx] > 500000LL) {
+			mix_input_reset(mix, idx, ssrc);
+			sink->mixer_idx = idx;
+		}
+	}
+
+	if (mix_add_(mix, frame, sink->mixer_idx, ssrc, sink))
 		ilog(LOG_ERR, "Failed to add decoded packet to mixed output");
 
 	return true;
