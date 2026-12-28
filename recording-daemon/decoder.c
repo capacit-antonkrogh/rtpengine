@@ -97,7 +97,8 @@ static int decoder_got_frame(decoder_t *dec, AVFrame *frame, void *sp, void *dp)
 			(unsigned int) frame->extended_data[0][3]);
 
 	if (metafile->recording_on) {
-		sink_add(&deco->mix_sink, frame);
+		if (!ssrc->skip_mix)
+			sink_add(&deco->mix_sink, frame);
 
 		if (output) {
 			dbg("SSRC %lx of stream #%lu has single output", ssrc->ssrc, stream->id);
@@ -106,7 +107,7 @@ static int decoder_got_frame(decoder_t *dec, AVFrame *frame, void *sp, void *dp)
 		}
 	}
 
-	if (metafile->forwarding_on)
+	if (metafile->forwarding_on && !ssrc->skip_mix)
 		sink_add(&deco->tls_mix_sink, frame);
 
 	if (ssrc->tls_fwd) {

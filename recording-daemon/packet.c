@@ -200,6 +200,20 @@ void packet_process(stream_t *stream, unsigned char *buf, unsigned len) {
 	ssrc_t *ssrc = ssrc_get(stream, ssrc_num);
 	if (!ssrc) // stream shutdown
 		goto out;
+
+	// packets still queued after a gap, due to a lost packet, are too late for the mix
+	int64_t now = now_us();
+	if (now - ssrc->last_packet_us > 500000LL) {
+		packet_t *old;
+		ssrc->skip_mix = true;
+		while ((old = packet_sequencer_force_next_packet(&ssrc->sequencer))) {
+			packet_decode(ssrc, old);
+			packet_free(old);
+		}
+		ssrc->skip_mix = false;
+	}
+	ssrc->last_packet_us = now;
+
 	if (packet_sequencer_insert(&ssrc->sequencer, &packet->p) < 0) {
 		dbg("skipping dupe packet (new seq %i prev seq %i)", packet->p.seq, ssrc->sequencer.a_seq);
 		goto skip;

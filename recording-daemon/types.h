@@ -121,6 +121,8 @@ struct ssrc_s {
 	metafile_t *metafile;
 	unsigned long ssrc;
 	packet_sequencer_t sequencer;
+	int64_t last_packet_us;
+	bool skip_mix; // decoding old packets
 	decode_t *decoders[128];
 	output_t *output;
 	tls_fwd_t *tls_fwd;
